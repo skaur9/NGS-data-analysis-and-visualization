@@ -1,3 +1,6 @@
+## Bash script for running trimmomatic for filtering low quality reads and adpater removal 
+## Author: Simranjeet Kaur
+
 #!/bin/bash
 
 # Define paths to input files, adapter sequence, and output directory
