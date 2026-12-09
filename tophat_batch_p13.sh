@@ -1,3 +1,6 @@
+## Bach script for parallel processing and alignment using Tophat2 
+## Author: Simranjeet Kaur
+
 #!/bin/bash
 
 #PBS -W group_list=cu_10031 -A cu_10031
