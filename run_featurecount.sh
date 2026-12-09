@@ -1,7 +1,9 @@
-#!/usr/bin/env bash
-# featureCounts gene-level counting from BAMs
+## Bach script for featureCounts gene-level counting from BAMs
 #   ./run_featurecounts.sh probe     # work out strandedness first (do this once)
 #   ./run_featurecounts.sh matrix    # count all BAMs -> one count matrix
+## Author: Simranjeet Kaur
+
+#!/bin/bash
 set -euo pipefail
 
 # modules
