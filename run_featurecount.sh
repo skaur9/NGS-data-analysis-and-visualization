@@ -1,107 +1,122 @@
-## Bach script for featureCounts gene-level counting from BAMs
-#   ./run_featurecounts.sh probe     # work out strandedness first (do this once)
-#   ./run_featurecounts.sh matrix    # count all BAMs -> one count matrix
+#!/bin/bash
+## Stage 2: featureCounts gene-level counting from BAMs
+## Strandedness and layout come from bam_qc.sh - run that first.
 ## Author: Simranjeet Kaur
 
-#!/bin/bash
+#   ./run_featurecount.sh
+#
+# Override the QC call only if you know better:
+#   STRAND=0 FORCE=1 ./run_featurecount.sh
 set -euo pipefail
 
-# modules
-module load subread/2.0.6         
-module load samtools/1.19
 
 # ---------------------------------------------------------------- config
-INPUT_DIR="${INPUT_DIR:-/home/projects/c********/star_alignment}"
-OUTPUT_DIR="${OUTPUT_DIR:-/home/projects/c********/featurecounts_p13_HI}"
-GTF_FILE="${GTF_FILE:-/home/projects/c********/Reference/GRCh38/GRCh38_107/GRCh38.107.reordered.gtf}"
+PROJECT_DIR="${PROJECT_DIR:-/hpcfs/groups/phoenix-hpc-mstir/dawson.r/EGAD_RNA}"
+INPUT_DIR="${INPUT_DIR:-${PROJECT_DIR}/bams}"
+OUTPUT_DIR="${OUTPUT_DIR:-${PROJECT_DIR}/counts}"
+GTF_FILE="${GTF_FILE:-${PROJECT_DIR}/reference/GRCh38.107.reordered.gtf}"
 
-STRAND="${STRAND:-2}"            # 0 unstranded | 1 forward | 2 reverse  (2 == htseq-count -s reverse)
-PAIRED="${PAIRED:-true}"         # false for single-end
-THREADS="${THREADS:-8}"
+QC_DIR="${QC_DIR:-${OUTPUT_DIR}/qc}"
+OUTPUT_COUNTS="${OUTPUT_COUNTS:-${OUTPUT_DIR}/gene_counts.txt}"
+COUNTS_MATRIX="${COUNTS_MATRIX:-${OUTPUT_DIR}/counts_matrix.tsv}"
+THREADS="${THREADS:-${SLURM_CPUS_PER_TASK:-8}}"
 
-# BAM path for a given sample name 
-bam_for() { echo "${INPUT_DIR}/$1/Aligned.sortedByCoord.out.bam"; }
-
-SAMPLES=(
-  "S1-9-CTRL" "S5-10-CTRL" "S9-11-CTRL" "S13-12-CTRL"
-  "S3-9-MIX" "S7-10-MIX" "S11-11-MIX" "S15-12-MIX"
-  "HI-1A-19_1.CTRL"  "HI-1A-19_2.IL+IFN"  "HI-1A-19_3.IFNa"
-  "HI-05C-19_1.CTRL" "HI-05C-19_2.IL+IFN" "HI-05C-19_3.IFNa"
-  "HI-06C-19_1.CTRL" "HI-06C-19_2.IL+IFN" "HI-06C-19_3.IFNa"
-  "HI-06D-18_1.CTRL" "HI-06D-18_2.IL+IFN" "HI-06D-18_3.IFNa"
-  "HI-07B-19_1.CTRL" "HI-07B-19_2.IL+IFN" "HI-07B-19_3.IFNa"
-)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib_samples.sh
+source "${SCRIPT_DIR}/lib_samples.sh"
 
 mkdir -p "$OUTPUT_DIR"
 
-# featureCounts paired-end flags
+# ---------------------------------------------------------------- idempotence
+if [ -s "${OUTPUT_COUNTS}" ] && [ "${FORCE:-0}" != "1" ]; then
+  echo "Counts file already exists at ${OUTPUT_COUNTS}, skipping." >&2
+  exit 0
+fi
+
+# ---------------------------------------------------------------- modules
+module load subread/2.0.6
+module load multiqc/1.21
+
+# ---------------------------------------------------------------- QC gate
+CONF="${QC_DIR}/strandedness.conf"
+if [ -f "$CONF" ]; then
+  # shellcheck disable=SC1090
+  source "$CONF"
+  echo "Loaded QC call from ${CONF}: STRAND=${STRAND:-unset} PAIRED=${PAIRED:-unset}"
+elif [ "${FORCE:-0}" != "1" ]; then
+  echo "ERROR: ${CONF} not found. Run ./bam_qc.sh first," >&2
+  echo "       or set STRAND/PAIRED yourself and rerun with FORCE=1." >&2
+  exit 1
+fi
+
+if [ "${QC_CONFIDENT:-false}" != "true" ] && [ "${FORCE:-0}" != "1" ]; then
+  echo "ERROR: QC did not produce a confident strand call." >&2
+  echo "       See ${QC_DIR}/qc_report.md, then rerun with FORCE=1 once resolved." >&2
+  exit 1
+fi
+
+: "${STRAND:?no STRAND available - set it explicitly with FORCE=1}"
+: "${PAIRED:?no PAIRED available - set it explicitly with FORCE=1}"
+[ "$PAIRED" != "MIXED" ] || { echo "ERROR: mixed PE/SE cohort - split the run." >&2; exit 1; }
+
 PE_FLAGS=()
-if [ "$PAIRED" = true ]; then PE_FLAGS=(-p --countReadPairs); fi
+[ "$PAIRED" = "true" ] && PE_FLAGS=(-p --countReadPairs)
 
-# ================================================================ probe
-# Counts a 2% read subsample under each -s setting and reports the
-# assignment rate. The true setting wins by a wide margin:
-#   ~ equal across all three          -> unstranded, use 0
-#   s=1 high, s=2 near zero           -> forward  (htseq: -s yes)
-#   s=2 high, s=1 near zero           -> reverse  (htseq: -s reverse)
-probe_strandedness() {
-  local bam; bam=$(bam_for "${SAMPLES[0]}")
-  local tmp="${OUTPUT_DIR}/.probe"; mkdir -p "$tmp"
-  echo "Probing strandedness on: $bam"
-  samtools view -s 0.02 -b -@ 4 "$bam" > "${tmp}/sub.bam"
+# ---------------------------------------------------------------- discover
+discover_bams
+echo "Counting with: -s ${STRAND}  paired=${PAIRED}  threads=${THREADS}"
 
-  printf '%-8s %-12s %-12s %s\n' "-s" "Assigned" "Total" "Assigned%"
-  for s in 0 1 2; do
-    featureCounts -T "$THREADS" ${PE_FLAGS[@]+"${PE_FLAGS[@]}"} \
-      -t exon -g gene_id -s "$s" \
-      -a "$GTF_FILE" -o "${tmp}/s${s}.txt" "${tmp}/sub.bam" 2> "${tmp}/s${s}.log"
-    local a t
-    a=$(awk '$1=="Assigned"{print $2}' "${tmp}/s${s}.txt.summary")
-    t=$(awk 'NR>1{sum+=$2} END{print sum}' "${tmp}/s${s}.txt.summary")
-    printf '%-8s %-12s %-12s %.1f%%\n' "$s" "$a" "$t" "$(echo "100*$a/$t" | bc -l)"
-  done
-  echo
-  echo "Set STRAND= to the winner, then rerun with: matrix"
-}
+# Stage 1 and stage 2 must see the same cohort; the glob could have moved on.
+if [ -s "${QC_DIR}/qc_strandedness.tsv" ]; then
+  qc_n=$(($(wc -l < "${QC_DIR}/qc_strandedness.tsv") - 1))
+  if [ "$qc_n" -ne "${#SAMPLES[@]}" ]; then
+    echo "WARNING: QC saw ${qc_n} samples, counting ${#SAMPLES[@]}." >&2
+    echo "         Rerun bam_qc.sh with FORCE=1 if BAMs were added or removed." >&2
+  fi
+fi
 
-# ================================================================ matrix
-# One featureCounts call over every BAM -> one count matrix.
-run_matrix() {
-  local bams=() missing=0
-  for s in "${SAMPLES[@]}"; do
-    local b; b=$(bam_for "$s")
-    if [ ! -f "$b" ]; then echo "MISSING BAM: $s -> $b" >&2; missing=1; fi
-    bams+=("$b")
-  done
-  [ "$missing" -eq 0 ] || { echo "Aborting: fix the paths above." >&2; exit 1; }
+# ---------------------------------------------------------------- count
+featureCounts \
+  -T "$THREADS" \
+  ${PE_FLAGS[@]+"${PE_FLAGS[@]}"} \
+  -t exon -g gene_id \
+  -s "$STRAND" \
+  -a "$GTF_FILE" \
+  -o "$OUTPUT_COUNTS" \
+  "${BAMS[@]}"
 
-  featureCounts \
-    -T "$THREADS" \
-    ${PE_FLAGS[@]+"${PE_FLAGS[@]}"} \
-    -t exon -g gene_id \
-    -s "$STRAND" \
-    -a "$GTF_FILE" \
-    -o "${OUTPUT_DIR}/featurecounts_raw.txt" \
-    "${bams[@]}"
+# ---------------------------------------------------------------- tidy outputs
+# featureCounts headers its count columns with full BAM paths; swap in sample names.
+{ printf 'gene_id'
+  printf '\t%s' "${SAMPLES[@]}"
+  printf '\n'
+  tail -n +3 "$OUTPUT_COUNTS" | cut -f1,7-
+} > "$COUNTS_MATRIX"
 
-  # Clean matrix: gene_id + one column per sample, sample names as headers
-  { printf 'gene_id'
-    for s in "${SAMPLES[@]}"; do printf '\t%s' "$s"; done
-    printf '\n'
-    tail -n +3 "${OUTPUT_DIR}/featurecounts_raw.txt" | cut -f1,7-
-  } > "${OUTPUT_DIR}/counts_matrix.tsv"
+tail -n +3 "$OUTPUT_COUNTS" | cut -f1,6 \
+  | sed '1i gene_id\tlength' > "${OUTPUT_DIR}/gene_lengths.tsv"
 
-  # Gene lengths, for TPM later if you want it
-  tail -n +3 "${OUTPUT_DIR}/featurecounts_raw.txt" | cut -f1,6 \
-    | sed '1i gene_id\tlength' > "${OUTPUT_DIR}/gene_lengths.tsv"
+cat > "${OUTPUT_DIR}/counting_parameters.txt" <<EOF
+date          $(date -Is)
+featureCounts $(featureCounts -v 2>&1 | grep -o 'v[0-9.]*' | head -1)
+gtf           ${GTF_FILE}
+strand        -s ${STRAND}   (from ${CONF})
+paired        ${PAIRED}
+feature/group exon / gene_id
+bam_glob      ${BAM_GLOB}
+naming        ${SAMPLE_SCHEME:-NA}
+samples       ${#SAMPLES[@]}
+forced        ${FORCE:-0}
+EOF
 
-  echo "Wrote ${OUTPUT_DIR}/counts_matrix.tsv"
-  column -t "${OUTPUT_DIR}/featurecounts_raw.txt.summary" | head -20
-}
+# ---------------------------------------------------------------- final MultiQC
+multiqc --force --quiet \
+  --outdir "${OUTPUT_DIR}/multiqc_final" \
+  --title "RNA-seq: BAM QC + featureCounts" \
+  "${QC_DIR}/samtools" "${QC_DIR}/rseqc" "${OUTPUT_DIR}"
 
-# ================================================================ dispatch
-case "${1:-matrix}" in
-  probe)  probe_strandedness ;;
-  matrix) run_matrix ;;
-  *) echo "usage: $0 {probe|matrix}" >&2; exit 1 ;;
-esac
+echo
+echo "Counts:  ${COUNTS_MATRIX}"
+echo "Params:  ${OUTPUT_DIR}/counting_parameters.txt"
+echo "MultiQC: ${OUTPUT_DIR}/multiqc_final/multiqc_report.html"
+column -t "${OUTPUT_COUNTS}.summary" | head -20
