@@ -1,3 +1,7 @@
+## R script for normalizing raw read counts and running differential expression analysis using EdgeR
+# The script was used to process UMI counts from a small RNAseq study published in Front Immunol (PMID: 34691048)
+# Includes before and after QC plots, heatmaps and Volcano plots  
+## Author: Simranjeet Kaur
 
 library(edgeR)
 library(locfit)
