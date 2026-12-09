@@ -3,6 +3,12 @@
 R and shell scripts for analysing total RNA-seq and small RNA-seq datasets with commonly used tools and methods. The scripts are working batch scripts from real projects rather than a packaged pipeline: each one is edited in place (paths, sample list, module versions) and submitted to an HPC scheduler.
 
 ---
+Paths in the older scripts are masked as `/home/projects/c********/`; the newer
+featureCounts scripts default to a `PROJECT_DIR` under `/hpcfs/groups/` and take
+every path from environment variables. Replace them, along with the `SAMPLES`
+array (older scripts) and the `module load` versions, before running anything.
+
+---
 
 ## Pipeline overview
 
@@ -55,11 +61,12 @@ Optional / alternative branches:
 | `tophat_batch_p13.sh` | alignment | PBS | Legacy; TopHat2 is unmaintained upstream |
 | `batch_sort_bam_parallel_p13.sh` | sorting | PBS | Name-sorts BAM for htseq-count |
 | `batch_htseq_parallel_p13.sh` | counting | PBS | htseq-count, GNU Parallel, `-s reverse` |
-| `bam_qc.sh` | QC | PBS/Slurm | samtools + RSeQC + MultiQC, writes the strand call |
+| `bam_qc.sh` | QC | Slurm | samtools + RSeQC + MultiQC, writes the strand call |
+| `lib_samples.sh` | helper | — | Shared BAM discovery; sourced by both stages |
 | `gtf2bed12.py` | helper | — | GTF to BED12 for RSeQC, no UCSC/BEDOPS dependency |
 | `parse_strandedness.py` | helper | — | Turns RSeQC output into a call + flag report |
-| `run_featurecount.sh` | counting | PBS/Slurm | featureCounts, single call, consumes the strand call |
-| `submit_featurecounts.sh` | submission | Slurm | Thin wrapper; takes the stage as an argument |
+| `run_featurecount.sh` | counting | Slurm | featureCounts, single call, consumes the strand call |
+| `submit_featurecounts.sh` | submission | Slurm | Wrapper for both stages; takes `qc` or `counts` |
 | `edgeR_norm_Plasma_exosome_small_RNAseq.R` | downstream | — | Normalisation, QC plots, DE, figures |
 
 ---
@@ -70,6 +77,8 @@ Run QC first. It decides strandedness from the data rather than assuming it, and
 the counting script refuses to run until it has a confident call.
 
 ```bash
+export PROJECT_DIR=/hpcfs/groups/phoenix-hpc-mstir/dawson.r/EGAD_RNA
+export GTF_FILE=$PROJECT_DIR/reference/GRCh38.107.reordered.gtf
 mkdir -p logs
 
 # Stage 1 - QC and strandedness
@@ -83,12 +92,25 @@ mkdir -p logs
 ./run_featurecount.sh
 ```
 
-Under a scheduler, via the wrapper:
+Under Slurm, via the wrapper:
 
 ```bash
-sbatch --job-name=qc     submit_featurecounts.sh qc
-sbatch --job-name=counts submit_featurecounts.sh counts
+mkdir -p logs
+sbatch --job-name=fc_qc     submit_featurecounts.sh qc
+# read qc/qc_report.md, then
+sbatch --job-name=fc_counts submit_featurecounts.sh counts
 ```
+
+The two stages can be chained. Stage 2 reads `QC_CONFIDENT` from
+`strandedness.conf` and aborts on its own if the call was not confident, so a
+dependency does not risk counting on an unverified default:
+
+```bash
+JID=$(sbatch --parsable --job-name=fc_qc submit_featurecounts.sh qc)
+sbatch --dependency=afterok:$JID --job-name=fc_counts submit_featurecounts.sh counts
+```
+
+Read `qc_report.md` before trusting the matrix either way.
 
 ### What stage 1 produces
 
@@ -115,6 +137,32 @@ fewer than 10 contig names shared between BAM and GTF.
 | `multiqc_final/` | BAM QC plus featureCounts assignment rates |
 
 ---
+
+## Sample discovery
+
+The two featureCounts stages do not carry a hard-coded sample list. They source
+`lib_samples.sh`, which expands `BAM_GLOB` and derives sample names, so both
+stages always see the same cohort.
+
+```bash
+BAM_GLOB="${INPUT_DIR}/*/*.bam"      # default: one folder per sample
+BAM_GLOB="${INPUT_DIR}/*.bam"        # flat directory of BAMs
+```
+
+Naming is automatic: if every BAM sits in its own folder the folder name becomes
+the sample name, otherwise the filename stem does. Force it with
+`SAMPLE_FROM=folder` or `SAMPLE_FROM=file`. Duplicate names abort the run rather
+than silently collide in the matrix.
+
+`BAM_EXCLUDE_RE` drops paths matching it, defaulting to STAR's transcriptome BAM
+(`Aligned.toTranscriptome.out.bam`). Without that exclusion a glob over STAR
+output folders counts every sample twice.
+
+Both stages are idempotent: stage 1 exits early if `strandedness.conf` exists,
+stage 2 if the counts file exists. `FORCE=1` overrides either. The checks run
+before the `module load` block, so a no-op rerun costs nothing.
+
+Sample names and paths must not contain spaces — the glob is word-split.
 
 ## Strandedness reference
 
@@ -194,6 +242,7 @@ Software, loaded as modules on the cluster:
 - MultiQC >= 1.14
 - GNU Parallel, for the older batch scripts
 - Python 3, for the two helper scripts
+- Bash 4+ (the discovery helper uses arrays and `nullglob`)
 - R with edgeR, locfit, statmod, ggfortify, gplots, RColorBrewer, calibrate
 
 Reference data: a genome FASTA, a matching GTF, and a STAR index built from the
@@ -205,23 +254,23 @@ same pair. Contig naming must be consistent between them and the BAMs.
 
 - Each script opens with a `##` description and author line, then the shebang.
 - Paths are masked as `/home/projects/c********/`; edit before use.
-- Sample names live in a `SAMPLES` array near the top of each batch script.
-- The older scripts carry `#PBS` directives for Torque; the newer featureCounts
-  scripts honour `THREADS` from the environment so either scheduler can drive
-  them.
+- Older batch scripts keep sample names in a `SAMPLES` array near the top; the
+  featureCounts stages discover them from `BAM_GLOB` instead (see above).
+- Scheduler: the older alignment and counting scripts carry `#PBS` directives
+  for Torque; the newer QC and featureCounts scripts are submitted through
+  `submit_featurecounts.sh`, which uses Slurm. The stage scripts themselves
+  contain no scheduler directives and take `THREADS` from the environment, so
+  porting them is a matter of swapping the wrapper's header.
 - Config values in the newer scripts use `${VAR:-default}`, so they can be
   overridden by exporting the variable instead of editing the file.
 
 ---
 
-## Notes/Issues
+## Known issues
 
-- `submit_featurecounts.sh` carries `#SBATCH` directives while every other
-  scheduled script in the repository uses `#PBS`. Pick one scheduler per site; a
-  PBS header for the wrapper needs `-v MODE=...` to pass the stage, since PBS
-  does not forward script arguments the way `sbatch` does.
-- `submit_featurecounts.sh` calls `run_featurecounts.sh` (plural) but the file in
-  this repository is `run_featurecount.sh` (singular). Rename one.
+- The repository targets two schedulers: `#PBS` in the older scripts, Slurm in
+  `submit_featurecounts.sh`. This is deliberate rather than an oversight, but it
+  means a single site will need to port one set or the other.
 - `tophat_batch_p13.sh` has a real group ID in its `#PBS` directives where the
   other scripts mask it, and its `SAMPLES` array repeats `E-14-22_3CYT`.
 - `batch_trimmomatic.sh` hard-codes a single adapter sequence.
