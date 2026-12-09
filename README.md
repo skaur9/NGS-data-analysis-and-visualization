@@ -164,6 +164,40 @@ before the `module load` block, so a no-op rerun costs nothing.
 
 Sample names and paths must not contain spaces — the glob is word-split.
 
+
+## Strandedness: two routes
+
+`bam_qc.sh` checks for `infer_experiment.py` on `PATH` and picks a method
+accordingly. The decision rule is identical either way, as is every output file;
+only the evidence differs, and `strandedness.conf` and `qc_report.md` record
+which was used.
+
+**RSeQC present** — `infer_experiment.py` classifies a read subsample against a
+BED12 gene model, and `read_distribution.py` adds exonic/intronic/intergenic
+breakdowns to MultiQC.
+
+**RSeQC absent** — a featureCounts probe runs instead, needing nothing beyond
+Subread and samtools. Per sample it counts a 5% read subsample under `-s 0`,
+`-s 1` and `-s 2` and records the assignment rate for each, in
+`qc/strand_probe/<sample>.probe.tsv`. Paired versus single is read from the SAM
+flags. The `-s 1` and `-s 2` rates substitute for RSeQC's pattern fractions:
+one dominant means a stranded library, a roughly even split means unstranded.
+
+The probe is adequate for the strand call. What it does not give you is
+RSeQC's read-distribution QC, so if you want that, install RSeQC into a
+virtualenv once:
+
+```bash
+python3 -m venv ~/venv/rseqc
+~/venv/rseqc/bin/pip install RSeQC
+export PATH="$HOME/venv/rseqc/bin:$PATH"   # before running bam_qc.sh
+```
+
+It pulls in pysam and bx-python, both of which compile C extensions, so do that
+on a compute node with a toolchain loaded rather than on the login node.
+
+---
+
 ## Strandedness reference
 
 The recurring question with this data. Do not guess it — `bam_qc.sh` infers it
