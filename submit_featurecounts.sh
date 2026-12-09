@@ -1,4 +1,7 @@
-#!/usr/bin/env bash
+## Bach script for running featurecount in two modes
+## Author: Simranjeet Kaur
+
+#!/bin/bash
 #SBATCH --job-name=featurecounts
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=16G
